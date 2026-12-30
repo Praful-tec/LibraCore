@@ -1,0 +1,18 @@
+<%@ taglib prefix="c" uri="jakarta.tags.core" %>
+<!doctype html>
+<html lang="en">
+<head>
+  <title>LibraCore · <c:out value="${pageTitle}" default="Library workspace"/></title>
+  <%@ include file="head.jspf" %>
+</head>
+<body>
+<div class="app-shell">
+  <%@ include file="sidebar.jspf" %>
+  <main class="main-area">
+    <%@ include file="topbar.jspf" %>
+    <div class="page-wrap">
+      <c:if test="${not empty flashMessage}">
+        <div class="notice success">
+          <span><c:out value="${flashMessage}"/></span>
+        </div>
+      </c:if>

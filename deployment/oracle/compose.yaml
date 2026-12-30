@@ -1,0 +1,90 @@
+services:
+  prepare-mysql-tls-volume:
+    image: mysql:8.0
+    user: "0:0"
+    entrypoint: ["sh", "-ec"]
+    command: ["install -d -o mysql -g mysql -m 0755 /run/mysql-tls"]
+    volumes:
+      - mysql_tls:/run/mysql-tls
+    restart: "no"
+
+  database:
+    image: mysql:8.0
+    restart: unless-stopped
+    depends_on:
+      prepare-mysql-tls-volume:
+        condition: service_completed_successfully
+    command: ["--require-secure-transport=ON"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in deployment/oracle/.env}
+      MYSQL_DATABASE: library_management
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in deployment/oracle/.env}
+      DB_MIGRATION_PASSWORD: ${DB_MIGRATION_PASSWORD:?set DB_MIGRATION_PASSWORD in deployment/oracle/.env}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - mysql_tls:/run/mysql-tls
+      - ../../database/docker-bootstrap.sh:/docker-entrypoint-initdb.d/01-library-users.sh:ro
+    healthcheck:
+      # Use the local socket deliberately: require_secure_transport applies to
+      # TCP clients, while this container-local health check must stay usable
+      # regardless of client TCP defaults.
+      test: ["CMD-SHELL", "test -s /run/mysql-tls/ca.pem && mysqladmin --protocol=socket -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      PUBLIC_HTTPS_HOST: ${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN in deployment/oracle/.env}
+      TRUST_PROXY_TLS: "true"
+      MYSQL_TLS_CA_FILE: /run/mysql-tls/ca.pem
+      DB_URL: jdbc:mysql://database:3306/library_management?serverTimezone=UTC&sslMode=VERIFY_CA&trustCertificateKeyStoreUrl=file:/tmp/campus-library-mysql-truststore.p12&trustCertificateKeyStoreType=PKCS12&trustCertificateKeyStorePassword=changeit
+      DB_USERNAME: library_app
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in deployment/oracle/.env}
+      DB_MIGRATION_USERNAME: library_migrator
+      DB_MIGRATION_PASSWORD: ${DB_MIGRATION_PASSWORD:?set DB_MIGRATION_PASSWORD in deployment/oracle/.env}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      DB_POOL_MIN_IDLE: ${DB_POOL_MIN_IDLE:-2}
+      DB_POOL_CONNECTION_TIMEOUT_MS: ${DB_POOL_CONNECTION_TIMEOUT_MS:-30000}
+      DB_POOL_IDLE_TIMEOUT_MS: ${DB_POOL_IDLE_TIMEOUT_MS:-600000}
+      DB_POOL_MAX_LIFETIME_MS: ${DB_POOL_MAX_LIFETIME_MS:-1800000}
+      DB_POOL_INIT_FAIL_TIMEOUT_MS: ${DB_POOL_INIT_FAIL_TIMEOUT_MS:-10000}
+      DB_POOL_NAME: ${DB_POOL_NAME:-CampusLibraryPool}
+      LIBRARY_BORROW_DAYS: ${LIBRARY_BORROW_DAYS:-14}
+      LIBRARY_BORROW_LIMIT: ${LIBRARY_BORROW_LIMIT:-5}
+      LIBRARY_FINE_PER_DAY: ${LIBRARY_FINE_PER_DAY:-2.00}
+    volumes:
+      - mysql_tls:/run/mysql-tls:ro
+    expose:
+      - "8080"
+
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:?set PUBLIC_DOMAIN in deployment/oracle/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  mysql_data:
+  mysql_tls:
+  caddy_data:
+  caddy_config:

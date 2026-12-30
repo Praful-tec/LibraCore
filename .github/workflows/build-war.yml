@@ -1,0 +1,125 @@
+name: Build, integration test, and package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    env:
+      DOCKER_HOST: unix:///var/run/docker.sock
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Verify Docker availability for MySQL integration tests
+        run: |
+          test -S /var/run/docker.sock
+          docker info
+      - name: Run unit, security, schema, and MySQL Testcontainers tests
+        run: mvn --batch-mode -Dtestcontainers.required=true clean test
+      - name: Upload Surefire reports for diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports-${{ github.run_id }}
+          path: target/surefire-reports/*.xml
+          if-no-files-found: warn
+      - name: Require MySQL Testcontainers tests to execute without skips
+        run: python3 scripts/verify-mysql-integration.py target/surefire-reports/TEST-com.library.MySqlCirculationIntegrationTest.xml
+      - name: Package WAR
+        run: mvn --batch-mode package
+      - name: Validate production Compose configuration
+        run: docker compose --env-file deployment/oracle/.env.example -f deployment/oracle/compose.yaml config --quiet
+      - name: Create isolated production smoke credentials
+        shell: bash
+        run: |
+          {
+            echo "PUBLIC_DOMAIN=localhost"
+            echo "MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)"
+            echo "DB_PASSWORD=$(openssl rand -hex 32)"
+            echo "DB_MIGRATION_PASSWORD=$(openssl rand -hex 32)"
+            echo "LIBRARY_BORROW_DAYS=14"
+            echo "LIBRARY_BORROW_LIMIT=5"
+            echo "LIBRARY_FINE_PER_DAY=2.00"
+          } > deployment/oracle/.env
+      - name: Start production application and Caddy with MySQL TLS
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          compose=(docker compose --env-file deployment/oracle/.env -f deployment/oracle/compose.yaml)
+          diagnostics() {
+            echo '--- Compose service states ---'
+            "${compose[@]}" ps -a || true
+            echo '--- Database, API, and proxy logs ---'
+            "${compose[@]}" logs --no-color --timestamps database api proxy || true
+            for service in database api proxy; do
+              echo "--- $service container and healthcheck details ---"
+              ids=$("${compose[@]}" ps -aq "$service" 2>/dev/null || true)
+              if [ -z "$ids" ]; then
+                echo 'No container was created.'
+                continue
+              fi
+              while IFS= read -r container; do
+                [ -n "$container" ] || continue
+                docker inspect --format 'name={{.Name}} status={{.State.Status}} exit={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}not-configured{{end}}' "$container" || true
+                docker inspect --format '{{if .State.Health}}{{range .State.Health.Log}}{{printf "healthcheck exit=%d output=%s\n" .ExitCode .Output}}{{end}}{{end}}' "$container" || true
+              done <<< "$ids"
+            done
+          }
+          on_error() {
+            status=$?
+            trap - ERR
+            echo "Production smoke startup failed (exit $status); collecting diagnostics before cleanup."
+            diagnostics
+            exit "$status"
+          }
+          trap on_error ERR
+          "${compose[@]}" up -d --build database api proxy
+          started=false
+          for attempt in {1..90}; do
+            if "${compose[@]}" logs api 2>&1 | grep 'application_startup database_migrations=complete' >/dev/null; then
+              started=true
+              break
+            fi
+            container=$("${compose[@]}" ps -aq api)
+            if [ -n "$container" ] && [ "$(docker inspect --format '{{.State.Status}}' "$container")" != "running" ]; then
+              diagnostics
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$started" != true ]; then
+            diagnostics
+            exit 1
+          fi
+          code=""
+          for attempt in {1..30}; do
+            code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' --max-time 5 http://localhost/health/ready || true)
+            if [ "$code" = "308" ]; then break; fi
+            sleep 2
+          done
+          test "$code" = "308"
+          curl --insecure --fail --silent --show-error --dump-header /tmp/campus-library-https-headers.txt https://localhost/health/ready --output /tmp/campus-library-health.json
+          grep -Eiq '^strict-transport-security: max-age=31536000' /tmp/campus-library-https-headers.txt
+          grep -Eiq '^content-security-policy: .*frame-ancestors .none.' /tmp/campus-library-https-headers.txt
+          grep -q '"status":"ready"' /tmp/campus-library-health.json
+          echo "Production MySQL TLS, Flyway startup, HTTP redirect, readiness, and HTTPS headers verified."
+      - name: Stop production smoke stack
+        if: always()
+        run: docker compose --env-file deployment/oracle/.env -f deployment/oracle/compose.yaml down -v || true
+      - name: Save WAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: campus-library-war
+          path: target/campus-library.war

@@ -1,0 +1,98 @@
+services:
+  prepare-mysql-tls-volume:
+    image: mysql:8.0
+    user: "0:0"
+    entrypoint: ["sh", "-ec"]
+    command: ["install -d -o mysql -g mysql -m 0755 /run/mysql-tls"]
+    volumes:
+      - mysql_tls:/run/mysql-tls
+    mem_limit: 64m
+    cpus: 0.25
+    restart: "no"
+    networks:
+      - loadtest
+
+  database:
+    image: mysql:8.0
+    command:
+      - --require-secure-transport=ON
+      - --innodb-buffer-pool-size=128M
+      - --max-connections=30
+    depends_on:
+      prepare-mysql-tls-volume:
+        condition: service_completed_successfully
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set a unique MYSQL_ROOT_PASSWORD in the private staging env file}
+      MYSQL_DATABASE: library_management_staging
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - mysql_tls:/run/mysql-tls
+      - ./export-staging-ca.sh:/docker-entrypoint-initdb.d/01-export-staging-ca.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /run/mysql-tls/ca.pem && mysqladmin --protocol=socket -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+    mem_limit: 512m
+    cpus: 1.25
+    restart: "no"
+    networks:
+      - loadtest
+
+  application:
+    image: tomcat:10.1-jdk17-temurin
+    depends_on:
+      database:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/usr/local/bin/campus-library-local-entrypoint.sh"]
+    command: ["catalina.sh", "run"]
+    environment:
+      APP_ENV: development
+      DB_URL: "jdbc:mysql://database:3306/library_management_staging?serverTimezone=UTC&sslMode=VERIFY_CA&trustCertificateKeyStoreUrl=file:/tmp/campus-library-local-mysql-truststore.p12&trustCertificateKeyStoreType=PKCS12&trustCertificateKeyStorePassword=${MYSQL_TRUSTSTORE_PASSWORD:?set a unique MYSQL_TRUSTSTORE_PASSWORD in the private staging env file}"
+      DB_USERNAME: library_app_loadtest
+      DB_PASSWORD: ${DB_APP_PASSWORD:?set a unique DB_APP_PASSWORD in the private staging env file}
+      DB_MIGRATION_USERNAME: library_migrator_loadtest
+      DB_MIGRATION_PASSWORD: ${DB_MIGRATOR_PASSWORD:?set a unique DB_MIGRATOR_PASSWORD in the private staging env file}
+      MYSQL_TLS_CA_FILE: /run/mysql-tls/ca.pem
+      MYSQL_TRUSTSTORE_PASSWORD: ${MYSQL_TRUSTSTORE_PASSWORD:?set a unique MYSQL_TRUSTSTORE_PASSWORD in the private staging env file}
+      DB_POOL_MAX_SIZE: 10
+      DB_POOL_MIN_IDLE: 2
+      JAVA_OPTS: "-Xms128m -Xmx256m"
+    volumes:
+      - ../target/campus-library.war:/usr/local/tomcat/webapps/campus-library.war:ro
+      - ./entrypoint-local.sh:/usr/local/bin/campus-library-local-entrypoint.sh:ro
+      - mysql_tls:/run/mysql-tls:ro
+    mem_limit: 512m
+    cpus: 1.5
+    restart: "no"
+    networks:
+      - loadtest
+
+  port-publisher:
+    image: haproxy:3.2-alpine
+    depends_on:
+      database:
+        condition: service_healthy
+      application:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:3307:3307"
+    networks:
+      - loadtest
+      - port-publishing
+    volumes:
+      - ./haproxy.local.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    mem_limit: 64m
+    cpus: 0.25
+    restart: "no"
+
+volumes:
+  mysql_data:
+  mysql_tls:
+
+networks:
+  loadtest:
+    internal: true
+  port-publishing: {}
