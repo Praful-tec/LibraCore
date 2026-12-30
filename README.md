@@ -151,17 +151,16 @@ See [the local staging guide](performance/LOCAL-STAGING.md) for detailed setup a
 ## Screenshots
 
 ### Landing Page
-
-![LibraCore landing page](screenshots/landing-page.png)
+![LibraCore Landing Page](screenshots/LibraCore-Library-Landing-Page.png)
 
 ### Browse Books
-
-![Browse books](screenshots/browse-books.png)
+![LibraCore Browse Books](screenshots/LibraCore-Library-Browse-Book.png)
 
 ### Librarian Dashboard
+![LibraCore Librarian Dashboard](screenshots/LibraCore-Librarian-Overview-Dashboard.png)
 
-![Librarian dashboard](screenshots/librarian-dashboard.png)
-
+### Account Creation
+![LibraCore Account Creation](screenshots/LibraCore-Library-Account-Create.png)
 ## Deployment Status
 
 The repository includes an optional Oracle Cloud Compose example under `deployment/oracle/`. It documents a possible Tomcat, MySQL, and Caddy deployment configuration. Actual Oracle Cloud deployment or production hosting is not claimed as completed.
